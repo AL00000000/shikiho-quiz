@@ -10,7 +10,7 @@ const param = new URLSearchParams(location.search).get("mute"); // ?mute=1 で�
 if (param !== null) LS.set("skq.mute", param !== "0");
 const MUTED = LS.get("skq.mute", false);
 
-let Q = [], SOURCE = "", G = null;
+let Q = [], SOURCE = "", ASOF = "", G = null;
 let hist = LS.get("skq.hist", {}); // 証券コード → [出た回数, 正解数, 最後が正解なら1]
 const conf = Object.assign({ scope: "n225", industry: "", count: 10, speed: 120, mode: "choice", speak: false }, LS.get("skq.conf", {}));
 
@@ -24,7 +24,7 @@ async function unlock(pw) {
   let z;
   try { z = await crypto.subtle.decrypt({ name: "AES-GCM", iv: b.slice(16, 28) }, key, b.slice(28)); } catch { throw new Error("pw"); }
   const d = JSON.parse(await new Response(new Blob([z]).stream().pipeThrough(new DecompressionStream("gzip"))).text());
-  SOURCE = d.source;
+  SOURCE = d.source; ASOF = `${Number(d.asof.slice(0, 4))}年${Number(d.asof.slice(4, 6))}月末時点`;
   Q = d.items.map(([code, name, text, masked, market, industry, index]) => ({ code, name, text, q: masked || text, market, industry, index }));
 }
 function renderGate() {
@@ -44,6 +44,7 @@ function renderGate() {
 // ---------- トップ ----------
 const inTop = (n) => (q) => !!RANK && RANK.map.get(q.code) <= n;
 const SCOPES = {
+  all: ["すべて", () => true],
   n225: ["日経225", (q) => q.index.includes("N")], topix: ["TOPIX", (q) => q.index.includes("T")],
   prime: ["プライム", (q) => q.market === "プライム"], standard: ["スタンダード", (q) => q.market === "スタンダード"], growth: ["グロース", (q) => q.market === "グロース"],
   tv100: ["直近1カ月の売買代金 トップ100", inTop(100)], tv200: ["直近1カ月の売買代金 トップ200", inTop(200)], tv400: ["直近1カ月の売買代金 トップ400", inTop(400)],
@@ -97,7 +98,7 @@ function bindSettings(onChange) {
     if (isTv() && !RANK && rankState !== "error") loadRank();
     const c = pool().length;
     el.textContent = isTv() && !RANK ? (rankState === "error" ? "売買代金のデータを読み込めませんでした。範囲を選び直すと、もう一度試します。" : "売買代金のデータを読み込んでいます…")
-      : `この範囲は${c.toLocaleString()}問${isTv() ? `（${RANK.label}の合計）` : ""}。まだ出ていない会社から先に出ます。`;
+      : `この範囲は${c.toLocaleString()}問${isTv() ? `（${RANK.label}の合計）` : ["topix", "prime", "standard", "growth"].includes(conf.scope) ? `（${ASOF}）` : ""}。まだ出ていない会社から先に出ます。`;
     onChange(c);
   };
   onRank = upd;

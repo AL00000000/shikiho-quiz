@@ -5,7 +5,7 @@
 - 問題データ `data.bin` はパスワードで暗号化してある（PBKDF2 → AES-GCM）。元の文章とパスワードはこのリポジトリに置かない。
 - 作り直し：元のメモを更新したら `python tools/build.py` → コミット → push。パスワードは手元の `local/pw.txt`（Git 対象外）。
 - 問題文はメモの要旨そのまま。会社名が文中に出る部分だけ「〇〇」に伏せる（自動＋`tools/build.py` の `EXTRA`）。伏せた結果は `local/masked.txt` に出る。
-- 出題範囲：日経225は `easy-hayaoshi-quiz/data/stock_meta/n225.txt`、TOPIX・市場は JPX の上場銘柄一覧（どちらも build.py で data.bin に入る）。売買代金トップは、開いたときに株ログの日次データを1カ月分読んで計算する（作り直し不要）。
+- 出題範囲：日経225は `easy-hayaoshi-quiz/data/stock_meta/n225.txt`、TOPIX・市場・業種は JPX の上場銘柄一覧（どちらも build.py で data.bin に入る）。JPX の分は `tools/update_jpx.py` を平日に定期実行し、毎月の更新（第3営業日）を自動で反映する。日経225は手で直す。売買代金トップは、開いたときに株ログの日次データを1カ月分読んで計算する（作り直し不要）。
 - 対戦（`match.js`・`net.js`）：部屋を作った人のブラウザが問題を配り、判定する。招待URL（`?r=部屋コード`）で入る人にはパスワードを聞かない。届くのはその部屋で出た問題だけ。通信は P2P、だめなら公開の中継（PeerJS 仲介サーバー・MQTT）。
 - js・css を直したら `index.html` の `?v=` を上げる（Pages が10分ためるため、新旧が混ざらないように）。
 - 動作確認は `?mute=1` を付けて開く（読み上げを止める）。

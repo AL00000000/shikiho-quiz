@@ -11,7 +11,7 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 sys.stdout.reconfigure(encoding="utf-8")
 ROOT = Path(__file__).resolve().parent.parent
 NOTE = max((Path.home() / "notes/notes/投資").glob("四季報特色欄DB_*.md"))
-JPX = Path.home() / "easy-hayaoshi-stock-work/jpx/data_j.xlsx"
+JPX = ROOT / "local/data_j.xlsx"  # 東証上場銘柄一覧。tools/update_jpx.py が毎月入れ替える
 N225 = Path.home() / "easy-hayaoshi-quiz/data/stock_meta/n225.txt"  # 日経平均の構成銘柄（入れ替えがあったらここを直す）
 ITER = 1_000_000  # app.js の ITER と同じにする
 
@@ -69,6 +69,7 @@ def mask(text, words):
 def main():
     ws = openpyxl.load_workbook(JPX, read_only=True).active
     jpx = {str(r[1]): r for r in ws.iter_rows(min_row=2, values_only=True)}
+    asof = str(next(iter(jpx.values()))[0])
     n225 = {l.strip() for l in N225.read_text(encoding="utf-8").splitlines() if l.strip() and not l.startswith("#")}
     items, skipped, masked = [], [], []
     for line in NOTE.read_text(encoding="utf-8").splitlines():
@@ -92,7 +93,7 @@ def main():
     assert len(set(codes)) == len(codes)
     unused = [c for c in EXTRA if c not in {m[0] for m in masked}]
     title = re.search(r"^title: (.+)$", NOTE.read_text(encoding="utf-8"), re.M).group(1)
-    raw = json.dumps({"source": title, "items": items}, ensure_ascii=False, separators=(",", ":")).encode()
+    raw = json.dumps({"source": title, "asof": asof, "items": items}, ensure_ascii=False, separators=(",", ":")).encode()
     pw = (ROOT / "local/pw.txt").read_text().strip().encode()
     salt, iv = os.urandom(16), os.urandom(12)
     key = PBKDF2HMAC(hashes.SHA256(), 32, salt, ITER).derive(pw)
@@ -101,4 +102,5 @@ def main():
     print(f"{len(items)}問 / 特色なしで除外 {len(skipped)} / 伏せ字 {len(masked)} / 伏せ語が見つからない {unused} / {(ROOT / 'data.bin').stat().st_size}バイト")
 
 
-main()
+if __name__ == "__main__":
+    main()
