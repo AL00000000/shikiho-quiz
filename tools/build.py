@@ -12,6 +12,7 @@ sys.stdout.reconfigure(encoding="utf-8")
 ROOT = Path(__file__).resolve().parent.parent
 NOTE = max((Path.home() / "notes/notes/投資").glob("四季報特色欄DB_*.md"))
 JPX = Path.home() / "easy-hayaoshi-stock-work/jpx/data_j.xlsx"
+N225 = Path.home() / "easy-hayaoshi-quiz/data/stock_meta/n225.txt"  # 日経平均の構成銘柄（入れ替えがあったらここを直す）
 ITER = 1_000_000  # app.js の ITER と同じにする
 
 nfkc = lambda s: unicodedata.normalize("NFKC", s)
@@ -68,6 +69,7 @@ def mask(text, words):
 def main():
     ws = openpyxl.load_workbook(JPX, read_only=True).active
     jpx = {str(r[1]): r for r in ws.iter_rows(min_row=2, values_only=True)}
+    n225 = {l.strip() for l in N225.read_text(encoding="utf-8").splitlines() if l.strip() and not l.startswith("#")}
     items, skipped, masked = [], [], []
     for line in NOTE.read_text(encoding="utf-8").splitlines():
         m = re.match(r"^([0-9][0-9A-Z]{3,4}) (.+?) \| (.+)$", line)
@@ -83,9 +85,10 @@ def main():
             masked.append((code, name, q))
         j = jpx.get(code)
         market = re.sub(r"（.*", "", j[3]) if j else ""
-        size = {"TOPIX Core30": "L", "TOPIX Large70": "L", "TOPIX Mid400": "M"}.get(j[9], "") if j else ""
-        items.append([code, name, text, q if q != text else "", market, j[5] if j else "", size])
+        index = ("N" if code in n225 else "") + ("T" if j and str(j[9]).startswith("TOPIX") else "")  # TOPIX は JPX の規模区分が付いている銘柄
+        items.append([code, name, text, q if q != text else "", market, j[5] if j else "", index])
     codes = [i[0] for i in items]
+    print("日経225", sum("N" in i[6] for i in items), "/ TOPIX", sum("T" in i[6] for i in items))
     assert len(set(codes)) == len(codes)
     unused = [c for c in EXTRA if c not in {m[0] for m in masked}]
     title = re.search(r"^title: (.+)$", NOTE.read_text(encoding="utf-8"), re.M).group(1)

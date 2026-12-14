@@ -12,7 +12,7 @@ const MUTED = LS.get("skq.mute", false);
 
 let Q = [], SOURCE = "", G = null;
 let hist = LS.get("skq.hist", {}); // 証券コード → [出た回数, 正解数, 最後が正解なら1]
-const conf = Object.assign({ scope: "all", industry: "", count: 10, speed: 120, mode: "choice", speak: false }, LS.get("skq.conf", {}));
+const conf = Object.assign({ scope: "n225", industry: "", count: 10, speed: 120, mode: "choice", speak: false }, LS.get("skq.conf", {}));
 
 // ---------- パスワード ----------
 async function unlock(pw) {
@@ -25,7 +25,7 @@ async function unlock(pw) {
   try { z = await crypto.subtle.decrypt({ name: "AES-GCM", iv: b.slice(16, 28) }, key, b.slice(28)); } catch { throw new Error("pw"); }
   const d = JSON.parse(await new Response(new Blob([z]).stream().pipeThrough(new DecompressionStream("gzip"))).text());
   SOURCE = d.source;
-  Q = d.items.map(([code, name, text, masked, market, industry, size]) => ({ code, name, text, q: masked || text, market, industry, size }));
+  Q = d.items.map(([code, name, text, masked, market, industry, index]) => ({ code, name, text, q: masked || text, market, industry, index }));
 }
 function renderGate() {
   app.innerHTML = `<form class="card gate"><h2>パスワード</h2><input type="password" inputmode="numeric" autocomplete="off" aria-label="パスワード"><p class="err" role="alert"></p><button class="big">開く</button></form>`;
@@ -42,11 +42,41 @@ function renderGate() {
 }
 
 // ---------- トップ ----------
+const inTop = (n) => (q) => !!RANK && RANK.map.get(q.code) <= n;
 const SCOPES = {
-  all: ["すべて", () => true], large: ["大型株（TOPIX100）", (q) => q.size === "L"], mid: ["大型・中型株（TOPIX500）", (q) => q.size],
+  n225: ["日経225", (q) => q.index.includes("N")], topix: ["TOPIX", (q) => q.index.includes("T")],
   prime: ["プライム", (q) => q.market === "プライム"], standard: ["スタンダード", (q) => q.market === "スタンダード"], growth: ["グロース", (q) => q.market === "グロース"],
-  wrong: ["前回まちがえた問題", (q) => hist[q.code] && !hist[q.code][2]],
+  tv100: ["直近1カ月の売買代金 トップ100", inTop(100)], tv200: ["直近1カ月の売買代金 トップ200", inTop(200)], tv400: ["直近1カ月の売買代金 トップ400", inTop(400)],
 };
+if (!SCOPES[conf.scope]) conf.scope = "n225";
+const isTv = () => conf.scope.startsWith("tv");
+
+// 売買代金の順位：株ログが毎営業日に保存している上位500銘柄の一覧（15:24時点）を、最新の日から1カ月分足して作る。
+// 上位500に入らなかった日は、その日の500番目の半分とみなす。ETFなど、問題にない銘柄は順位から除く
+const TV_URL = "https://al00000000.github.io/kabulog/data/";
+let RANK = null, rankState = "", onRank = () => {}; // rankState: "" / "loading" / "error"
+async function loadRank() {
+  if (RANK || rankState === "loading") return;
+  rankState = "loading";
+  const get = async (f, cache) => { const r = await fetch(TV_URL + f + ".json", { cache }); if (!r.ok) throw new Error(f); return r.json(); };
+  try {
+    const dates = (await get("index", "no-cache")).dates.slice().sort(), to = dates.at(-1), d = new Date(to + "T00:00:00Z");
+    const day = d.getUTCDate(); d.setUTCDate(1); d.setUTCMonth(d.getUTCMonth() - 1);
+    d.setUTCDate(Math.min(day, new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate())); // 3/31 の1カ月前は 2月末
+    const from = d.toISOString().slice(0, 10), use = dates.filter((x) => x > from), key = use.join() + "/" + Q.length;
+    let c = LS.get("skq.rank", null);
+    if (!c || c.key !== key) {
+      const days = (await Promise.all(use.map((x) => get(x, "default")))).map((x) => new Map(x.stocks.map((s) => [s.code, Number(s.value.replace(/,/g, "")) || 0])));
+      const sums = Q.map((q) => [q.code, days.some((m) => m.has(q.code)) ? days.reduce((t, m) => t + (m.get(q.code) ?? Math.min(...m.values()) / 2), 0) : 0]);
+      c = { key, codes: sums.filter((x) => x[1]).sort((a, b) => b[1] - a[1]).slice(0, 400).map((x) => x[0]) };
+      LS.set("skq.rank", c);
+    }
+    const md = (x) => Number(x.slice(5, 7)) + "/" + Number(x.slice(8));
+    RANK = { map: new Map(c.codes.map((x, i) => [x, i + 1])), label: `${md(use[0])}〜${md(to)}の${use.length}営業日` };
+    rankState = "";
+  } catch { rankState = "error"; }
+  onRank();
+}
 const pool = () => Q.filter((q) => SCOPES[conf.scope][1](q) && (!conf.industry || q.industry === conf.industry));
 const opts = (list, cur) => list.map(([v, t]) => `<option value="${esc(v)}"${String(v) === String(cur) ? " selected" : ""}>${esc(t)}</option>`).join("");
 function settingsHTML(modes = [["choice", "会社名の4択"], ["input", "会社名を入力"]]) {
@@ -62,8 +92,16 @@ ${speakHTML()}</div><p id="n" class="muted"></p>`;
 const speakHTML = () => `<label class="check"><input type="checkbox" id="speak"${conf.speak ? " checked" : ""}>問題文を読み上げる</label>`;
 const bindSpeak = () => { $("#speak").onchange = (e) => { conf.speak = e.target.checked; LS.set("skq.conf", conf); }; };
 function bindSettings(onChange) {
-  const upd = () => { const c = pool().length; $("#n").textContent = `この範囲は${c.toLocaleString()}問。まだ出ていない会社から先に出ます。`; onChange(c); };
-  for (const k of ["scope", "industry", "count", "mode", "speed"]) $("#" + k).onchange = (e) => { conf[k] = ["count", "speed"].includes(k) ? Number(e.target.value) : e.target.value; LS.set("skq.conf", conf); upd(); };
+  const upd = () => {
+    const el = $("#n"); if (!el) return;
+    if (isTv() && !RANK && rankState !== "error") loadRank();
+    const c = pool().length;
+    el.textContent = isTv() && !RANK ? (rankState === "error" ? "売買代金のデータを読み込めませんでした。範囲を選び直すと、もう一度試します。" : "売買代金のデータを読み込んでいます…")
+      : `この範囲は${c.toLocaleString()}問${isTv() ? `（${RANK.label}の合計）` : ""}。まだ出ていない会社から先に出ます。`;
+    onChange(c);
+  };
+  onRank = upd;
+  for (const k of ["scope", "industry", "count", "mode", "speed"]) $("#" + k).onchange = (e) => { conf[k] = ["count", "speed"].includes(k) ? Number(e.target.value) : e.target.value; LS.set("skq.conf", conf); if (rankState === "error") rankState = ""; upd(); };
   bindSpeak(); upd();
 }
 function drawList() { // 今の設定で出す問題を選ぶ
@@ -73,12 +111,14 @@ function drawList() { // 今の設定で出す問題を選ぶ
 function renderHome() {
   stopAll(); G = null; $("#quit").hidden = true;
   const played = Object.values(hist), seen = played.length, n = played.reduce((a, h) => a + h[0], 0), ok = played.reduce((a, h) => a + h[1], 0);
+  const wrong = Q.filter((q) => hist[q.code] && !hist[q.code][2]);
   app.innerHTML = `<div class="card"><h2>特色を聞いて、会社名を答える</h2>${settingsHTML()}<button id="start" class="big">ひとりではじめる</button></div>
 <div class="card"><h2>人と対戦する</h2><form id="mk"><label>あなたの名前<input type="text" id="name" maxlength="12" autocomplete="nickname" value="${esc(LS.get("skq.name", ""))}"></label>
 <button class="big">部屋を作って招待する</button></form><p class="muted">招待URLを送ると、相手はパスワードなしで入れます。問題の範囲などは部屋の中でも変えられます。</p></div>
-<div class="card"><div class="row"><span>出た会社 ${seen.toLocaleString()} / ${Q.length.toLocaleString()}社・正答率 ${n ? Math.round(ok / n * 100) + "%" : "－"}</span>${n ? `<button id="reset" class="sub">記録を消す</button>` : ""}</div>
+<div class="card"><div class="row"><span>出た会社 ${seen.toLocaleString()} / ${Q.length.toLocaleString()}社・正答率 ${n ? Math.round(ok / n * 100) + "%" : "－"}</span>${n ? `<button id="reset" class="sub">記録を消す</button>` : ""}</div>${wrong.length ? `<p><button id="wrong" class="sub">前回まちがえた${wrong.length}問をやり直す</button></p>` : ""}
 <p class="muted">問題文はメモ「${esc(SOURCE)}」の要旨そのままです。会社名が文中に出る部分だけ「〇〇」にしてあり、答えのあとに全文が出ます。記録はひとりで遊んだ分だけ、このブラウザに残ります。</p></div>`;
   if ($("#reset")) $("#reset").onclick = () => { if (confirm("これまでの記録を消しますか？")) { hist = {}; LS.set("skq.hist", hist); renderHome(); } };
+  if ($("#wrong")) $("#wrong").onclick = () => startGame(wrong);
   $("#start").onclick = () => startGame(drawList());
   $("#mk").onsubmit = (e) => { e.preventDefault(); createRoom($("#name").value); };
   bindSettings((c) => { $("#start").disabled = !c; });
