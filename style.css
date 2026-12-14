@@ -36,3 +36,14 @@ label.check { display: flex; gap: 8px; align-items: center; }
 .list { list-style: none; margin: 0; padding: 0; }
 .list li { border-top: 1px solid #ddd; padding: 10px 0; font-size: 14px; line-height: 1.6; }
 @media (max-width: 480px) { .grid { grid-template-columns: 1fr; } #qtext { font-size: 20px; } header { padding: 8px 14px; } h1 { font-size: 16px; } }
+
+/* 対戦 */
+.players { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 12px; padding: 0; list-style: none; }
+.players li { display: flex; align-items: baseline; gap: 8px; max-width: 100%; padding: 6px 12px; border-radius: 8px; background: #e8edf5; border: 2px solid transparent; overflow-wrap: anywhere; }
+.players b { font-size: 22px; }
+.players .top { background: #fdf0c4; }
+.players .now { border-color: #e67e22; }
+.players .off { opacity: .45; }
+.url { font-size: 15px; overflow-wrap: anywhere; user-select: all; background: #f4f1ea; border-radius: 6px; padding: 10px; }
+.status { min-height: 1.7em; margin: 8px 0; }
+#net { position: sticky; top: 0; z-index: 2; padding: 8px 16px; background: #fdf0c4; text-align: center; font-size: 14px; }

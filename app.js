@@ -49,29 +49,39 @@ const SCOPES = {
 };
 const pool = () => Q.filter((q) => SCOPES[conf.scope][1](q) && (!conf.industry || q.industry === conf.industry));
 const opts = (list, cur) => list.map(([v, t]) => `<option value="${esc(v)}"${String(v) === String(cur) ? " selected" : ""}>${esc(t)}</option>`).join("");
-function renderHome() {
-  stopAll(); G = null; $("#quit").hidden = true;
+function settingsHTML(modes = [["choice", "会社名の4択"], ["input", "会社名を入力"]]) {
   const inds = [...new Set(Q.map((q) => q.industry).filter(Boolean))].sort((a, b) => a.localeCompare(b, "ja"));
-  const played = Object.values(hist), seen = played.length, n = played.reduce((a, h) => a + h[0], 0), ok = played.reduce((a, h) => a + h[1], 0);
-  app.innerHTML = `<div class="card"><h2>特色を聞いて、会社名を答える</h2><div class="grid">
+  return `<div class="grid">
 <label>範囲<select id="scope">${opts(Object.entries(SCOPES).map(([k, v]) => [k, v[0]]), conf.scope)}</select></label>
 <label>業種<select id="industry">${opts([["", "すべての業種"], ...inds.map((x) => [x, x])], conf.industry)}</select></label>
 <label>問題数<select id="count">${opts([[10, "10問"], [20, "20問"], [50, "50問"], [0, "範囲の全部"]], conf.count)}</select></label>
-<label>答え方<select id="mode">${opts([["choice", "会社名の4択"], ["input", "会社名を入力"]], conf.mode)}</select></label>
+<label>答え方<select id="mode">${opts(modes, conf.mode)}</select></label>
 <label>文字の速さ<select id="speed">${opts([[200, "ゆっくり"], [120, "ふつう"], [70, "はやい"], [0, "最初から全文"]], conf.speed)}</select></label>
-<label class="check"><input type="checkbox" id="speak"${conf.speak ? " checked" : ""}>問題文を読み上げる</label></div>
-<p id="n" class="muted"></p><button id="start" class="big">はじめる</button></div>
-<div class="card"><div class="row"><span>出た会社 ${seen.toLocaleString()} / ${Q.length.toLocaleString()}社・正答率 ${n ? Math.round(ok / n * 100) + "%" : "－"}</span>${n ? `<button id="reset" class="sub">記録を消す</button>` : ""}</div>
-<p class="muted">問題文はメモ「${esc(SOURCE)}」の要旨そのままです。会社名が文中に出る部分だけ「〇〇」にしてあり、答えのあとに全文が出ます。記録はこのブラウザだけに残ります。</p></div>`;
-  const upd = () => { const c = pool().length; $("#n").textContent = `この範囲は${c.toLocaleString()}問。まだ出ていない会社から先に出ます。`; $("#start").disabled = !c; };
+${speakHTML()}</div><p id="n" class="muted"></p>`;
+}
+const speakHTML = () => `<label class="check"><input type="checkbox" id="speak"${conf.speak ? " checked" : ""}>問題文を読み上げる</label>`;
+const bindSpeak = () => { $("#speak").onchange = (e) => { conf.speak = e.target.checked; LS.set("skq.conf", conf); }; };
+function bindSettings(onChange) {
+  const upd = () => { const c = pool().length; $("#n").textContent = `この範囲は${c.toLocaleString()}問。まだ出ていない会社から先に出ます。`; onChange(c); };
   for (const k of ["scope", "industry", "count", "mode", "speed"]) $("#" + k).onchange = (e) => { conf[k] = ["count", "speed"].includes(k) ? Number(e.target.value) : e.target.value; LS.set("skq.conf", conf); upd(); };
-  $("#speak").onchange = (e) => { conf.speak = e.target.checked; LS.set("skq.conf", conf); };
+  bindSpeak(); upd();
+}
+function drawList() { // 今の設定で出す問題を選ぶ
+  const p = shuffle(pool()).sort((a, b) => (hist[a.code]?.[0] || 0) - (hist[b.code]?.[0] || 0));
+  return shuffle(conf.count ? p.slice(0, conf.count) : p);
+}
+function renderHome() {
+  stopAll(); G = null; $("#quit").hidden = true;
+  const played = Object.values(hist), seen = played.length, n = played.reduce((a, h) => a + h[0], 0), ok = played.reduce((a, h) => a + h[1], 0);
+  app.innerHTML = `<div class="card"><h2>特色を聞いて、会社名を答える</h2>${settingsHTML()}<button id="start" class="big">ひとりではじめる</button></div>
+<div class="card"><h2>人と対戦する</h2><form id="mk"><label>あなたの名前<input type="text" id="name" maxlength="12" autocomplete="nickname" value="${esc(LS.get("skq.name", ""))}"></label>
+<button class="big">部屋を作って招待する</button></form><p class="muted">招待URLを送ると、相手はパスワードなしで入れます。問題の範囲などは部屋の中でも変えられます。</p></div>
+<div class="card"><div class="row"><span>出た会社 ${seen.toLocaleString()} / ${Q.length.toLocaleString()}社・正答率 ${n ? Math.round(ok / n * 100) + "%" : "－"}</span>${n ? `<button id="reset" class="sub">記録を消す</button>` : ""}</div>
+<p class="muted">問題文はメモ「${esc(SOURCE)}」の要旨そのままです。会社名が文中に出る部分だけ「〇〇」にしてあり、答えのあとに全文が出ます。記録はひとりで遊んだ分だけ、このブラウザに残ります。</p></div>`;
   if ($("#reset")) $("#reset").onclick = () => { if (confirm("これまでの記録を消しますか？")) { hist = {}; LS.set("skq.hist", hist); renderHome(); } };
-  $("#start").onclick = () => {
-    const p = shuffle(pool()).sort((a, b) => (hist[a.code]?.[0] || 0) - (hist[b.code]?.[0] || 0));
-    startGame(conf.count ? p.slice(0, conf.count) : p);
-  };
-  upd();
+  $("#start").onclick = () => startGame(drawList());
+  $("#mk").onsubmit = (e) => { e.preventDefault(); createRoom($("#name").value); };
+  bindSettings((c) => { $("#start").disabled = !c; });
 }
 
 // ---------- 出題 ----------
@@ -80,6 +90,11 @@ function stopAll() { clearInterval(stream); clearInterval(timer); if ("speechSyn
 function speak(text) {
   if (MUTED || !conf.speak || !("speechSynthesis" in window)) return;
   for (const part of text.replace(/〇〇/g, "まるまる").match(/[^。、]+[。、]?/g) || []) { const u = new SpeechSynthesisUtterance(part); u.lang = "ja-JP"; u.rate = 1.15; speechSynthesis.speak(u); }
+}
+function makeChoices(q, not = []) { // 同じ業種から3社を混ぜる。not は先に間違えた人が選んだ社名
+  const others = shuffle(Q.filter((x) => x !== q && x.industry === q.industry && !not.includes(x.name)));
+  const rest = others.length < 3 ? shuffle(Q.filter((x) => x !== q && x.industry !== q.industry && !not.includes(x.name))) : [];
+  return shuffle([q, ...[...others, ...rest].slice(0, 3)]);
 }
 function startGame(list) { G = { list: shuffle(list), i: -1, log: [] }; $("#quit").hidden = false; nextQuestion(); }
 function nextQuestion() {
@@ -115,8 +130,7 @@ function buzz() {
   stopAll(); G.phase = "answer";
   const q = G.q, act = $("#act");
   if (conf.mode === "choice") {
-    const others = shuffle(Q.filter((x) => x !== q && x.industry === q.industry)), rest = others.length < 3 ? shuffle(Q.filter((x) => x !== q && x.industry !== q.industry)) : [];
-    G.choices = shuffle([q, ...[...others, ...rest].slice(0, 3)]);
+    G.choices = makeChoices(q);
     act.innerHTML = `<div class="choices">${G.choices.map((c, i) => `<button data-i="${i}"><b>${i + 1}</b>${esc(c.name)}</button>`).join("")}</div>`;
     act.querySelectorAll("button").forEach((b) => b.onclick = () => choose(Number(b.dataset.i)));
     countdown(12, () => finish(false, "", true));
@@ -166,15 +180,10 @@ function renderEnd() {
   if (miss.length) $("#again").onclick = () => startGame(miss);
   scrollTo(0, 0);
 }
-$("#quit").onclick = () => (G && G.log.length ? renderEnd() : renderHome());
+$("#quit").onclick = () => (M ? leaveRoom() : G && G.log.length ? renderEnd() : renderHome());
 addEventListener("keydown", (e) => {
   if (!G || e.repeat || e.isComposing || /^(INPUT|SELECT)$/.test(e.target.tagName)) return;
   if (e.code === "Space" && G.phase === "read") { e.preventDefault(); buzz(); }
   else if (G.phase === "answer" && /^[1-4]$/.test(e.key)) choose(Number(e.key) - 1);
 });
-
-(async () => {
-  const pw = SS.get("skq.pw", null);
-  if (pw) { app.innerHTML = `<p class="muted">開いています…</p>`; try { await unlock(pw); return renderHome(); } catch {} }
-  renderGate();
-})();
+// 起動は match.js の最後（招待URLで開いたときはパスワードを聞かずに部屋へ入る）
