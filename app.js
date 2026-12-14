@@ -25,7 +25,7 @@ async function unlock(pw) {
   try { z = await crypto.subtle.decrypt({ name: "AES-GCM", iv: b.slice(16, 28) }, key, b.slice(28)); } catch { throw new Error("pw"); }
   const d = JSON.parse(await new Response(new Blob([z]).stream().pipeThrough(new DecompressionStream("gzip"))).text());
   SOURCE = d.source; ASOF = `${Number(d.asof.slice(0, 4))}年${Number(d.asof.slice(4, 6))}月末時点`;
-  Q = d.items.map(([code, name, text, masked, market, industry, index]) => ({ code, name, text, q: masked || text, market, industry, index }));
+  Q = d.items.map(([code, name, text, masked, market, industry, index, yomi]) => ({ code, name, text, q: masked || text, market, industry, index, yomi }));
 }
 function renderGate() {
   app.innerHTML = `<form class="card gate"><h2>パスワード</h2><input type="password" inputmode="numeric" autocomplete="off" aria-label="パスワード"><p class="err" role="alert"></p><button class="big">開く</button></form>`;
@@ -80,13 +80,14 @@ async function loadRank() {
 }
 const pool = () => Q.filter((q) => SCOPES[conf.scope][1](q) && (!conf.industry || q.industry === conf.industry));
 const opts = (list, cur) => list.map(([v, t]) => `<option value="${esc(v)}"${String(v) === String(cur) ? " selected" : ""}>${esc(t)}</option>`).join("");
-function settingsHTML(modes = [["choice", "会社名の4択"], ["input", "会社名を入力"]]) {
+const MODES = { choice: "会社名の4択", input: "会社名を入力", voice: "音声で答える" };
+function settingsHTML() {
   const inds = [...new Set(Q.map((q) => q.industry).filter(Boolean))].sort((a, b) => a.localeCompare(b, "ja"));
   return `<div class="grid">
 <label>範囲<select id="scope">${opts(Object.entries(SCOPES).map(([k, v]) => [k, v[0]]), conf.scope)}</select></label>
 <label>業種<select id="industry">${opts([["", "すべての業種"], ...inds.map((x) => [x, x])], conf.industry)}</select></label>
 <label>問題数<select id="count">${opts([[10, "10問"], [20, "20問"], [50, "50問"], [0, "範囲の全部"]], conf.count)}</select></label>
-<label>答え方<select id="mode">${opts(modes, conf.mode)}</select></label>
+<label>答え方<select id="mode">${opts(Object.entries(MODES), conf.mode)}</select></label>
 <label>文字の速さ<select id="speed">${opts([[200, "ゆっくり"], [120, "ふつう"], [70, "はやい"], [0, "最初から全文"]], conf.speed)}</select></label>
 ${speakHTML()}</div><p id="n" class="muted"></p>`;
 }
@@ -127,7 +128,7 @@ function renderHome() {
 
 // ---------- 出題 ----------
 let stream = null, timer = null;
-function stopAll() { clearInterval(stream); clearInterval(timer); if ("speechSynthesis" in window) speechSynthesis.cancel(); }
+function stopAll() { stopRec(); clearInterval(stream); clearInterval(timer); if ("speechSynthesis" in window) speechSynthesis.cancel(); }
 function speak(text) {
   if (MUTED || !conf.speak || !("speechSynthesis" in window)) return;
   for (const part of text.replace(/〇〇/g, "まるまる").match(/[^。、]+[。、]?/g) || []) { const u = new SpeechSynthesisUtterance(part); u.lang = "ja-JP"; u.rate = 1.15; speechSynthesis.speak(u); }
@@ -176,10 +177,10 @@ function buzz() {
     act.querySelectorAll("button").forEach((b) => b.onclick = () => choose(Number(b.dataset.i)));
     countdown(12, () => finish(false, "", true));
   } else {
-    act.innerHTML = `<form><label>会社名か証券コード<input type="text" autocomplete="off" enterkeyhint="done"></label><button class="big">答える</button></form>`;
-    const i = act.querySelector("input"); i.focus();
-    act.querySelector("form").onsubmit = (e) => { e.preventDefault(); if (i.value.trim()) finish(judge(q, i.value), i.value.trim()); };
-    countdown(40, () => finish(judge(q, i.value), i.value.trim(), true));
+    const voice = conf.mode === "voice"; let late = false;
+    if (voice) loadOnyomi();
+    const go = answerBox(act, voice, (v, alts) => finish(voice ? judgeVoice(q, [v, ...alts]) : judge(q, v), v, late));
+    countdown(voice ? 25 : 40, () => { late = true; go(); });
   }
 }
 const choose = (i) => { if (G?.phase === "answer" && G.choices?.[i]) finish(G.choices[i] === G.q, G.choices[i].name); };
@@ -190,9 +191,99 @@ const bare = (s) => { let a = flat(s), p; do { p = a; a = a.replace(/(ホルデ�
 function judge(q, text) {
   const a = flat(text);
   if (!a) return false;
-  if (a === flat(q.name) || a === q.code.toLowerCase()) return true;
+  const yomi = flat(q.yomi);
+  if (a === flat(q.name) || a === q.code.toLowerCase() || a === yomi) return true;
   // 略した形がほかの会社の正式名と同じなら、その会社を答えたとみなす
-  return bare(text) === bare(q.name) && !Q.some((x) => x !== q && flat(x.name) === a);
+  return [bare(q.name), bare(q.yomi)].includes(bare(text)) && !isOther(q, a);
+}
+const isOther = (q, a) => Q.some((x) => x !== q && flat(x.name) === a);
+
+// ---------- 音声入力 ----------
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+// 音声の判定：聞き取りの候補のどれかが正解か、音が同じなら正解（「曲用」「局要」→ 極洋）
+const judgeVoice = (q, texts) => texts.some((t) => judge(q, t)) || texts.some((t) => soundsLike(q, t));
+let ON = null; // 漢字 → 音読み（カタカナ）。onyomi.js は早押しクイズ本体と同じファイル（Unicode Unihan から作った表）
+function loadOnyomi() {
+  if (ON || document.querySelector("script[src^=onyomi]")) return;
+  const sc = document.createElement("script"); sc.src = "onyomi.js";
+  sc.onload = () => { ON = new Map(window.ONYOMI.split("|").map((e) => { const [k, v] = e.split(":"); return [k, v.split(",").map(romaKana)]; })); };
+  document.head.append(sc);
+}
+const ROMA = (() => {
+  const m = { SHI: "シ", CHI: "チ", TSU: "ツ", FU: "フ", JI: "ジ", N: "ン" };
+  const rows = { "": "アイウエオ", K: "カキクケコ", S: "サシスセソ", T: "タチツテト", N: "ナニヌネノ", H: "ハヒフヘホ", M: "マミムメモ", R: "ラリルレロ", G: "ガギグゲゴ", Z: "ザジズゼゾ", D: "ダヂヅデド", B: "バビブベボ", P: "パピプペポ" };
+  for (const [c, r] of Object.entries(rows)) [...r].forEach((k, i) => { m[c + "AIUEO"[i]] = k; });
+  Object.assign(m, { YA: "ヤ", YU: "ユ", YO: "ヨ", WA: "ワ", WO: "ヲ" });
+  for (const [c, k] of Object.entries({ K: "キ", N: "ニ", H: "ヒ", M: "ミ", R: "リ", G: "ギ", B: "ビ", P: "ピ" })) ["ャ", "ュ", "ョ"].forEach((y, i) => { m[c + "Y" + "AUO"[i]] = k + y; });
+  for (const [c, k] of Object.entries({ SH: "シ", CH: "チ", J: "ジ" })) ["ャ", "ュ", "ョ"].forEach((y, i) => { m[c + "AUO"[i]] = k + y; });
+  return m;
+})();
+function romaKana(r) { let o = "", i = 0; while (i < r.length) { const n = [3, 2, 1].find((k) => ROMA[r.slice(i, i + k)]); if (!n) return ""; o += ROMA[r.slice(i, i + n)]; i += n; } return o; }
+// 濁点・小さい字の違いは無視して比べる
+const fold = (s) => s.normalize("NFD").replace(/[゙゚]/g, "").replace(/[ァィゥェォッャュョヮ]/g, (c) => ({ "ァ": "ア", "ィ": "イ", "ゥ": "ウ", "ェ": "エ", "ォ": "オ", "ッ": "ツ", "ャ": "ヤ", "ュ": "ユ", "ョ": "ヨ", "ヮ": "ワ" }[c]));
+const isKata = (s) => /^[ァ-ヶ]+$/.test(s), isKanji = (c) => /\p{Script=Han}/u.test(c);
+function readsAs(text, target) { // 漢字を音読みのどれかで読んで、全体が target になるか
+  let at = new Set([0]);
+  for (const c of text) {
+    const rs = isKata(c) ? [fold(c)] : (ON?.get(c) || []).filter(Boolean).map(fold).flatMap((r) => (/[クキチツ]$/.test(r) ? [r, r.slice(0, -1) + "ツ"] : [r])); // 学校＝ガク→ガッ
+    const next = new Set();
+    for (const p of at) for (const r of rs) if (target.startsWith(r, p)) next.add(p + r.length);
+    if (!next.size) return false;
+    at = next;
+  }
+  return at.has(target.length);
+}
+function distance(a, b) {
+  let d = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) { const n = [i]; for (let j = 1; j <= b.length; j++) n[j] = Math.min(d[j] + 1, n[j - 1] + 1, d[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)); d = n; }
+  return d[b.length];
+}
+function soundsLike(q, text) {
+  const a = flat(text);
+  if (a.length < 2 || isOther(q, a)) return false; // ほかの会社の名前そのものなら、その会社を答えたとみなす
+  for (const h of new Set([a, bare(text)])) {
+    for (const n of new Set([flat(q.name), bare(q.name)])) { // 村田制作所 → 村田製作所：違うのが同じ音読みの漢字2文字まで
+      if (h.length !== n.length || h.length < 3) continue;
+      const diff = [...h].map((c, i) => [c, n[i]]).filter(([x, y]) => x !== y);
+      if (diff.length <= 2 && diff.length < h.length && diff.every(([x, y]) => isKanji(x) && isKanji(y) && (ON?.get(x) || []).some((r) => r && ON.get(y)?.includes(r)))) return true;
+    }
+    for (const y of new Set([flat(q.yomi), bare(q.yomi)].map(fold))) {
+      if (y.length < 3) continue;
+      if (readsAs(h, y)) return true;
+      if (isKata(h)) { const k = fold(h), lim = y.length >= 9 ? 2 : y.length >= 5 ? 1 : 0; if (lim && distance(k, y) <= lim) return true; }
+    }
+  }
+  return false;
+}
+let rec = null;
+function stopRec() { const r = rec; rec = null; if (r) try { r.abort(); } catch {} }
+// 文字・音声の解答欄。send(文字, 聞き取りの候補) を1回だけ呼ぶ。戻り値は「今の内容で送る」関数（時間切れ用）
+function answerBox(act, voice, send) {
+  act.innerHTML = `<form>${voice ? `<p id="mic" class="status" role="status"></p>` : ""}<label>${voice ? "聞き取った会社名（直せます）" : "会社名か証券コード"}<input type="text" autocomplete="off" enterkeyhint="done"></label><button class="big">答える</button>${voice && SR ? `<p><button type="button" id="again" class="sub">言い直す</button></p>` : ""}</form>`;
+  const i = act.querySelector("input"), mic = $("#mic");
+  let alts = [], heard = "", sent = false;
+  const go = () => { if (sent) return; sent = true; stopRec(); const v = i.value.trim(); send(v, v && v === heard ? alts : []); }; // 手で直したら、直した文字だけで判定する
+  act.querySelector("form").onsubmit = (e) => { e.preventDefault(); if (i.value.trim()) go(); };
+  const listen = () => {
+    stopRec(); alts = []; heard = i.value = ""; mic.textContent = "会社名を話してください…";
+    const r = rec = new SR(); let dead = false;
+    r.lang = "ja-JP"; r.interimResults = true; r.maxAlternatives = 5;
+    r.onresult = (e) => {
+      if (rec !== r) return;
+      const res = e.results[e.results.length - 1], clean = (x) => x.transcript.replace(/[。、]/g, "").trim();
+      i.value = clean(res[0]);
+      if (res.isFinal) { alts = [...res].map(clean); heard = i.value; mic.textContent = "よければ「答える」を押してください。"; act.querySelector(".big").focus({ preventScroll: true }); }
+    };
+    r.onerror = (e) => {
+      if (rec !== r || ["no-speech", "aborted"].includes(e.error)) return;
+      dead = true; mic.textContent = /not-allowed/.test(e.error) ? "マイクが許可されていません。文字で入力してください。" : "聞き取れませんでした（" + e.error + "）。言い直すか、文字で入力してください。";
+    };
+    r.onend = () => { if (rec === r && !dead && !heard && !i.value) setTimeout(() => { if (rec === r) listen(); }, 150); }; // 黙って考えている間に打ち切られたら聞き直す
+    try { r.start(); } catch { mic.textContent = "「言い直す」を押すと聞き取りを始めます。"; }
+  };
+  if (voice && SR) { i.oninput = stopRec; $("#again").onclick = listen; listen(); }
+  else { if (voice) mic.textContent = "このブラウザは音声入力に対応していません。文字で入力してください。"; i.focus(); }
+  return go;
 }
 
 function finish(ok, given, timeout) {
@@ -203,9 +294,9 @@ function finish(ok, given, timeout) {
   G.draw(true); $(".timer").hidden = true;
   const why = ok ? "正解" : timeout ? "時間切れ" : pressed ? "不正解" : "わからない";
   $("#act").innerHTML = `<p class="result ${ok ? "ok" : "ng"}" role="status">${why}${pressed ? `<span class="muted">（${Math.round(G.shown / G.len * 100)}%まで聞いて押した）</span>` : ""}</p>
-${!ok && given ? `<p>あなたの答え：${esc(given)}</p>` : ""}<p class="answer">${esc(q.name)}</p>
+${given && (!ok || (conf.mode === "voice" && flat(given) !== flat(q.name))) ? `<p>${ok ? "聞き取り" : "あなたの答え"}：${esc(given)}</p>` : ""}<p class="answer">${esc(q.name)}</p>
 <p class="muted">${esc([q.code, q.market, q.industry].filter(Boolean).join("・"))}</p>${q.q !== q.text ? `<p class="full">${esc(q.text)}</p>` : ""}
-${!ok && given && conf.mode === "input" ? `<p><button id="fix" class="sub">合っていたので正解にする</button></p>` : ""}<button id="next" class="big">${G.i + 1 < G.list.length ? "次の問題" : "結果を見る"}</button>`;
+${!ok && given && conf.mode !== "choice" ? `<p><button id="fix" class="sub">合っていたので正解にする</button></p>` : ""}<button id="next" class="big">${G.i + 1 < G.list.length ? "次の問題" : "結果を見る"}</button>`;
   const shownAt = performance.now();
   $("#next").onclick = () => { if (performance.now() - shownAt > 400) nextQuestion(); }; // 時間切れと同時に押したキーで次へ飛ばさない
   if ($("#fix")) $("#fix").onclick = () => { entry.ok = true; const x = hist[q.code]; x[1]++; x[2] = 1; LS.set("skq.hist", hist); $(".result").className = "result ok"; $(".result").textContent = "正解"; $("#fix").remove(); $("#next").focus(); };

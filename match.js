@@ -2,8 +2,8 @@
 /* 招待URLでの対戦。部屋を作った人のブラウザ（H）が審判で、全員の画面（M）は届いた知らせのとおりに描く。
  * 部屋を作った人も1人の参加者として同じ画面を使う。正解は、発表するまで参加者へ送らない。 */
 const COLLECT_MS = 300;   // 最初の押下から、ほぼ同時の押下を待つ時間。順番は各自の画面で問題文が出てからの時間で比べる
-const THINK_SEC = 10, NEXT_SEC = 7, SILENT_MS = 15000;
-const ANSWER_SEC = { choice: 12, input: 40 };
+const THINK_SEC = 10, NEXT_SEC = 7, VOTE_SEC = 20, SILENT_MS = 15000;
+const ANSWER_SEC = { choice: 12, input: 40, voice: 25 };
 let H = null, M = null;
 const myPid = SS.get("skq.pid", null) || Math.random().toString(36).slice(2, 10);
 SS.set("skq.pid", myPid);
@@ -25,6 +25,7 @@ function openRoom(r) { // r は新しい部屋か、読み込み直す前に残�
   M = { host: true, code: r.code, players: [], ready: false };
   history.replaceState(null, "", "?r=" + r.code);
   enterMatch(); saveRoom(); castRoom();
+  if (r.mode === "voice") loadOnyomi();
   if (r.playing) { H.i = H.log.length - 1; $("#app").innerHTML = `<p class="muted">部屋を立て直しています…</p>`; H.timer = setTimeout(hostNext, 6000); } // 参加者がつなぎ直すのを待って、その問題からやり直す
   Net.host(r.code, {
     onReady() { M.ready = true; if (H.phase === "lobby") renderLobby(); },
@@ -45,7 +46,7 @@ const sendTo = (pid, m) => (pid === myPid ? onMsg(m) : H.conns.has(pid) && post(
 const hostPlayer = (pid) => H.players.find((p) => p.pid === pid);
 const roomMsg = () => ({ type: "room", players: H.players.map((p) => ({ ...p })), phase: H.phase, about: aboutConf() });
 const castRoom = () => cast(roomMsg());
-const aboutConf = () => [SCOPES[conf.scope][0], conf.industry || "すべての業種", (conf.count ? Math.min(conf.count, pool().length) : pool().length) + "問", conf.mode === "choice" ? "4択" : "入力"].join("・");
+const aboutConf = () => [SCOPES[conf.scope][0], conf.industry || "すべての業種", (conf.count ? Math.min(conf.count, pool().length) : pool().length) + "問", MODES[conf.mode]].join("・");
 
 function hostData(c, m) {
   if (!m || typeof m !== "object") return;
@@ -70,6 +71,7 @@ function online(c) {
   if (["read", "collect", "answer", "reveal"].includes(H.phase)) post(c, { ...questionMsg(), ms: hostMs(), out: [...H.out] });
   if (H.phase === "answer") post(c, { type: "lock", pid: H.who, ms: H.ms });
   if (["reveal", "end"].includes(H.phase)) post(c, H.last);
+  if (H.vote) post(c, voteMsg());
 }
 function offline(pid) {
   H.conns.delete(pid);
@@ -80,6 +82,7 @@ function offline(pid) {
   castRoom();
   if (H.phase === "answer" && H.who === pid) answered(false, "");
   else if (H.phase === "read" && allOut()) reveal(null);
+  else if (H.vote) countVotes();
 }
 const allOut = () => H.players.filter((p) => p.on).every((p) => H.out.has(p.pid));
 const hostMs = () => (H.phase === "read" || H.phase === "collect" ? H.ms + performance.now() - H.t0 : H.ms);
@@ -89,17 +92,18 @@ function startMatch() {
   const list = drawList();
   if (!list.length) return;
   H.players = H.players.filter((p) => p.on); H.players.forEach((p) => { p.score = 0; });
+  if (conf.mode === "voice") loadOnyomi();
   Object.assign(H, { list, i: -1, log: [], mode: conf.mode, speed: conf.speed });
   hostNext();
 }
 function hostNext() {
-  clearTimeout(H.timer);
+  clearTimeout(H.timer); H.vote = null;
   if (++H.i >= H.list.length) {
     H.phase = "end"; castRoom();
     H.last = { type: "end", log: H.log }; cast(H.last); saveRoom();
     return;
   }
-  Object.assign(H, { phase: "read", ms: 0, out: new Set(), buzzes: [], given: [], who: null });
+  Object.assign(H, { phase: "read", ms: 0, out: new Set(), buzzes: [], given: [], misses: [], who: null });
   castRoom(); cast(questionMsg());
   readOn(); saveRoom();
 }
@@ -111,6 +115,7 @@ function readOn() {
 function act(pid, m) {
   const reading = H.phase === "read" || H.phase === "collect";
   if (m.i !== H.i) return;
+  if (H.phase === "reveal") return m.type === "claim" ? claim(pid) : m.type === "vote" && vote(pid, m.yes === true);
   if (m.type === "buzz" && reading && !H.out.has(pid) && !H.buzzes.some((b) => b.pid === pid)) {
     H.buzzes.push({ pid, ms: Math.max(H.ms, Number(m.ms) || 0) });
     if (H.phase === "read") { H.phase = "collect"; clearTimeout(H.timer); H.timer = setTimeout(decide, COLLECT_MS); }
@@ -120,7 +125,10 @@ function act(pid, m) {
   } else if (m.type === "ans" && H.phase === "answer" && pid === H.who) {
     const q = H.list[H.i];
     if (H.mode === "choice") { const x = H.choices[m.v]; if (x) answered(x === q, x.name); }
-    else { const t = String(m.v ?? "").slice(0, 60); answered(judge(q, t), t); }
+    else {
+      const t = String(m.v ?? "").slice(0, 60), alts = Array.isArray(m.alts) ? m.alts.slice(0, 5).map((x) => String(x).slice(0, 60)) : [];
+      answered(H.mode === "voice" ? judgeVoice(q, [t, ...alts]) : judge(q, t), t);
+    }
   }
 }
 function decide() {
@@ -138,18 +146,53 @@ function answered(ok, given) {
   const pid = H.who;
   if (ok) { hostPlayer(pid).score++; return reveal(pid); }
   H.out.add(pid); H.given.push(given);
-  if (allOut()) return reveal(null, { pid, given });
+  if (given) H.misses.push({ pid, given });
+  if (allOut()) return reveal(null);
   cast({ type: "wrong", pid, given, ms: H.ms });
   readOn();
 }
-function reveal(win, miss) {
+function reveal(win) {
   clearTimeout(H.timer);
   H.phase = "reveal";
   const { name, code, market, industry, text, q } = H.list[H.i];
   H.log.push({ name, code, text, win: win && hostPlayer(win).name });
   castRoom();
-  H.last = { type: "reveal", win, miss, item: { name, code, market, industry, text, q }, last: H.i + 1 >= H.list.length };
+  H.last = { type: "reveal", win, misses: H.misses, claims: H.mode === "choice" ? [] : H.misses.map((x) => x.pid), item: { name, code, market, industry, text, q }, last: H.i + 1 >= H.list.length };
   cast(H.last); saveRoom();
+  H.timer = setTimeout(hostNext, NEXT_SEC * 1000);
+}
+// 「合っていたので正解にする」：不正解になった人が聞き、ほかの参加者全員が認めたら正解にする。1問1点なので、あとから正解した人の点は移る
+const voteMsg = () => ({ type: "vote", pid: H.vote.pid, given: H.vote.given, voters: H.vote.voters, yes: [...H.vote.yes], from: H.last.win });
+function claim(pid) {
+  if (H.vote || !H.last.claims.includes(pid)) return;
+  const voters = H.players.filter((p) => p.on && p.pid !== pid).map((p) => p.pid);
+  if (!voters.length) return;
+  clearTimeout(H.timer);
+  H.vote = { pid, given: H.misses.find((x) => x.pid === pid).given, voters, yes: new Set() };
+  cast(voteMsg());
+  H.timer = setTimeout(() => endVote(false, "時間内に全員の返事がそろわなかった"), VOTE_SEC * 1000 + 700);
+}
+function vote(pid, yes) {
+  if (!H.vote || !H.vote.voters.includes(pid)) return;
+  if (!yes) return endVote(false, "認めない人がいた");
+  H.vote.yes.add(pid); countVotes();
+}
+function countVotes() { // 途中で切断した人は数えない。聞いた本人や、返事をする人がいなくなったら取りやめ
+  const v = H.vote, on = v.voters.filter((p) => hostPlayer(p)?.on);
+  if (!hostPlayer(v.pid)?.on || !on.length) return endVote(false, "切断したため取りやめ");
+  if (on.every((p) => v.yes.has(p))) return endVote(true);
+  cast(voteMsg());
+}
+function endVote(ok, why) {
+  clearTimeout(H.timer);
+  const pid = H.vote.pid, name = hostPlayer(pid)?.name || "？", L = H.last; H.vote = null;
+  if (ok) {
+    if (L.win) hostPlayer(L.win).score--;
+    hostPlayer(pid).score++; H.log[H.log.length - 1].win = name;
+    L.claims = L.claims.slice(0, L.claims.indexOf(pid)); L.win = pid; // このあと聞けるのは、もっと先に答えていた人だけ
+  } else L.claims = L.claims.filter((p) => p !== pid);
+  L.note = ok ? `全員一致で、${name}さんの「${H.misses.find((x) => x.pid === pid).given}」を正解にしました` : `${name}さんの答えは不正解のままです（${why}）`;
+  castRoom(); cast(L); saveRoom();
   H.timer = setTimeout(hostNext, NEXT_SEC * 1000);
 }
 
@@ -231,6 +274,7 @@ function onMsg(m) {
     run(m.ms);
   } else if (m.type === "pass") { M.out.add(m.pid); if (m.pid === myPid && M.step === "read") drawBuzz(); }
   else if (m.type === "reveal") showReveal(m);
+  else if (m.type === "vote") showVote(m);
 }
 
 function renderLobby() {
@@ -281,27 +325,35 @@ function matchBuzz() {
 }
 function askMe(m) {
   M.step = "ask"; M.choices = m.choices;
-  const act = $("#act"), send = (v) => { if (M.step !== "ask") return; M.step = "sent"; stopAll(); act.querySelectorAll("button,input").forEach((b) => { b.disabled = true; }); up({ type: "ans", i: M.q.i, v }); };
+  const act = $("#act"), send = (v, alts) => { if (M.step !== "ask") return; M.step = "sent"; stopAll(); act.querySelectorAll("button,input").forEach((b) => { b.disabled = true; }); up({ type: "ans", i: M.q.i, v, alts }); };
   M.send = send;
   if (m.choices) {
     act.innerHTML = `<div class="choices">${m.choices.map((c, i) => `<button data-i="${i}"><b>${i + 1}</b>${esc(c)}</button>`).join("")}</div>`;
     act.querySelectorAll("button").forEach((b) => { b.onclick = () => send(Number(b.dataset.i)); });
     countdown(ANSWER_SEC.choice, () => {});
   } else {
-    act.innerHTML = `<form><label>会社名か証券コード<input type="text" autocomplete="off" enterkeyhint="done"></label><button class="big">答える</button></form>`;
-    const i = act.querySelector("input"); i.focus();
-    act.querySelector("form").onsubmit = (e) => { e.preventDefault(); if (i.value.trim()) send(i.value.trim()); };
-    countdown(ANSWER_SEC.input, () => send(i.value.trim()));
+    const go = answerBox(act, M.q.mode === "voice", send);
+    countdown(ANSWER_SEC[M.q.mode], go);
   }
 }
 function showReveal(m) {
   stopAll(); M.step = "reveal"; M.who = m.win; drawPlayers();
   const q = M.q, x = m.item;
   $("#qtext").innerHTML = esc(q.chars.slice(0, q.shown).join("")) + `<span class="rest">${esc(q.chars.slice(q.shown).join(""))}</span>`;
-  $("#act").innerHTML = `<p class="result ${m.win === myPid ? "ok" : "ng"}" role="status">${m.win ? (m.win === myPid ? "あなたの正解" : esc(nameOf(m.win)) + "さんの正解") : "正解者なし"}</p>${m.miss && m.miss.given ? `<p class="muted">${esc(nameOf(m.miss.pid))}の答え：${esc(m.miss.given)}</p>` : ""}
-<p class="answer">${esc(x.name)}</p><p class="muted">${esc([x.code, x.market, x.industry].filter(Boolean).join("・"))}</p>${x.q !== x.text ? `<p class="full">${esc(x.text)}</p>` : ""}${M.host ? `<button id="next" class="big">${m.last ? "結果を見る" : "次の問題"}</button>` : ""}`;
-  if (M.host) $("#next").onclick = () => { if (H.phase === "reveal") hostNext(); };
+  $("#act").innerHTML = `<p class="result ${m.win === myPid ? "ok" : "ng"}" role="status">${m.win ? (m.win === myPid ? "あなたの正解" : esc(nameOf(m.win)) + "さんの正解") : "正解者なし"}</p>${m.note ? `<p class="status">${esc(m.note)}</p>` : ""}${m.misses.map((x) => `<p class="muted">${esc(nameOf(x.pid))}の答え：${esc(x.given)}</p>`).join("")}
+<p class="answer">${esc(x.name)}</p><p class="muted">${esc([x.code, x.market, x.industry].filter(Boolean).join("・"))}</p>${x.q !== x.text ? `<p class="full">${esc(x.text)}</p>` : ""}<div id="vote">${m.claims.includes(myPid) ? `<p><button id="fix" class="sub">合っていたので正解にしていいか、みんなに聞く</button></p>` : ""}</div>${M.host ? `<button id="next" class="big">${m.last ? "結果を見る" : "次の問題"}</button>` : ""}`;
+  if (M.host) $("#next").onclick = () => { if (H.phase === "reveal" && !H.vote) hostNext(); };
+  if ($("#fix")) $("#fix").onclick = () => { $("#fix").disabled = true; up({ type: "claim", i: q.i }); };
   countdown(NEXT_SEC, () => {});
+}
+function showVote(m) {
+  const el = $("#vote"); if (!el) return;
+  const i = M.q.i, mine = m.voters.includes(myPid) && !m.yes.includes(myPid), rest = m.voters.filter((p) => !m.yes.includes(p)).map((p) => nameOf(p) + (p === myPid ? "" : "さん"));
+  if ($("#next")) $("#next").hidden = true;
+  if (!m.yes.length) countdown(VOTE_SEC, () => {});
+  el.innerHTML = `<p class="status" role="status">${m.pid === myPid ? "あなた" : esc(nameOf(m.pid)) + "さん"}の答え「<b>${esc(m.given)}</b>」を正解にしていい？${m.from ? `<br><span class="muted">認めると、1点は${esc(nameOf(m.from))}${m.from === myPid ? "" : "さん"}から移ります。</span>` : ""}</p>`
+    + (mine ? `<div class="row"><button id="yes">いいよ</button><button id="no" class="sub">だめ</button></div>` : `<p class="muted">返事待ち：${esc(rest.join("、"))}</p>`);
+  if (mine) for (const b of ["yes", "no"]) $("#" + b).onclick = () => { el.querySelectorAll("button").forEach((x) => { x.disabled = true; }); up({ type: "vote", i, yes: b === "yes" }); };
 }
 function renderMatchEnd(m) {
   stopAll(); M.q = null; M.who = null;
