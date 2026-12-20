@@ -264,12 +264,12 @@ function onMsg(m) {
   if (m.type === "q") return renderMatchQ(m);
   if (!M.q) return;
   if (m.type === "lock") {
-    stopAll(); M.who = m.pid; M.step = "lock"; M.ms = m.ms; showTo(m.ms); drawPlayers();
+    stopAll(); Sound.buzz(); M.who = m.pid; M.step = "lock"; M.ms = m.ms; showTo(m.ms); drawPlayers();
     $("#act").innerHTML = m.pid === myPid ? "" : `<p class="status"><b>${esc(nameOf(m.pid))}</b>さんが解答中…</p>`;
     countdown(ANSWER_SEC[M.q.mode], () => {});
   } else if (m.type === "ask") askMe(m);
   else if (m.type === "wrong") {
-    M.who = null; M.out.add(m.pid); drawPlayers();
+    M.who = null; M.out.add(m.pid); drawPlayers(); Sound.wrong();
     M.note = `${m.pid === myPid ? "あなた" : nameOf(m.pid) + "さん"}は不正解${m.given ? "（" + m.given + "）" : "（時間切れ）"}`;
     run(m.ms);
   } else if (m.type === "pass") { M.out.add(m.pid); if (m.pid === myPid && M.step === "read") drawBuzz(); }
@@ -300,7 +300,7 @@ function renderMatchQ(m) {
   stopAll();
   M.q = { i: m.i, mode: m.mode, speed: m.speed, chars: [...m.text], shown: 0, head: m.head }; M.who = null; M.out = new Set(m.out); M.note = "";
   app.innerHTML = `<div class="card"><ul class="players"></ul><div class="muted">${m.i + 1} / ${m.total}問</div>${m.head ? `<p class="head">${esc(m.head)}</p>` : ""}<p id="qtext"></p><div class="timer"><div style="width:100%"></div></div><div id="act"></div></div>`;
-  drawPlayers(); run(m.ms || 0);
+  drawPlayers(); Sound.start(); run(m.ms || 0);
 }
 function run(from) { // 問題文を from ミリ秒の位置から流す
   stopAll(); M.step = "read"; M.t0 = performance.now() - from;
@@ -338,6 +338,7 @@ function askMe(m) {
 }
 function showReveal(m) {
   stopAll(); M.step = "reveal"; M.who = m.win; drawPlayers();
+  if (m.note) { if (m.note.startsWith("全員一致")) Sound.correct(); } else if (m.win) Sound.correct(); else if (m.misses.length) Sound.wrong(); // 最後の人が間違えて終わったとき
   const q = M.q, x = m.item;
   $("#qtext").innerHTML = esc(q.chars.slice(0, q.shown).join("")) + `<span class="rest">${esc(q.chars.slice(q.shown).join(""))}</span>`;
   $("#act").innerHTML = `<p class="result ${m.win === myPid ? "ok" : "ng"}" role="status">${m.win ? (m.win === myPid ? "あなたの正解" : esc(nameOf(m.win)) + "さんの正解") : "正解者なし"}</p>${m.note ? `<p class="status">${esc(m.note)}</p>` : ""}${m.misses.map((x) => `<p class="muted">${esc(nameOf(x.pid))}の答え：${esc(x.given)}</p>`).join("")}

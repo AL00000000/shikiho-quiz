@@ -10,6 +10,61 @@ const param = new URLSearchParams(location.search).get("mute"); // ?mute=1 で�
 if (param !== null) LS.set("skq.mute", param !== "0");
 const MUTED = LS.get("skq.mute", false);
 
+// ===================== 効果音（早押しクイズ本体 easy-hayaoshi-quiz の app.js と同じもの。?mute=1 のときは鳴らさない） =====================
+const Sound = {
+  ctx: null,
+  unlock() { // ブラウザは操作があるまで音を出せないので、最初のクリック/キーで準備する
+    if (!this.ctx) { const A = window.AudioContext || window.webkitAudioContext; if (A) this.ctx = new A(); }
+    if (this.ctx && this.ctx.state === "suspended") this.ctx.resume();
+  },
+  tone(freq, start, dur, { type = "sine", vol = 0.25, attack = 0.005, filter = null } = {}) {
+    const ctx = this.ctx; if (!ctx || MUTED) return;
+    const t = ctx.currentTime + start;
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = type; o.frequency.setValueAtTime(freq, t);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(vol, t + attack);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    let node = o;
+    if (filter) { const f = ctx.createBiquadFilter(); f.type = "lowpass"; f.frequency.value = filter; o.connect(f); node = f; }
+    node.connect(g); g.connect(ctx.destination);
+    o.start(t); o.stop(t + dur + 0.05);
+  },
+  noise(start, dur, { vol = 0.2, hp = 1000, lp = 12000 } = {}) {
+    const ctx = this.ctx; if (!ctx || MUTED) return;
+    const t = ctx.currentTime + start, len = Math.ceil(ctx.sampleRate * dur), b = ctx.createBuffer(1, len, ctx.sampleRate), d = b.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    const s = ctx.createBufferSource(), h = ctx.createBiquadFilter(), l = ctx.createBiquadFilter(), g = ctx.createGain();
+    s.buffer = b; h.type = "highpass"; h.frequency.value = hp; l.type = "lowpass"; l.frequency.value = lp;
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.005); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    s.connect(h); h.connect(l); l.connect(g); g.connect(ctx.destination); s.start(t); s.stop(t + dur);
+  },
+  // 出題：「ジャン！」（和音を一発＋シンバル。se.html の候補3を本人が選択・2026-11-27）
+  start() {
+    for (const f of [261.6, 329.6, 392, 523.3]) this.tone(f, 0, 0.8, { type: "sawtooth", vol: 0.09, filter: 3000 });
+    this.tone(130.8, 0, 0.8, { type: "square", vol: 0.12, filter: 800 });
+    this.noise(0, 0.9, { vol: 0.12, hp: 5000 });
+  },
+  // 早押し：「ピロリローン」
+  buzz() {
+    [1047, 1319, 1568, 2093].forEach((f, i) => this.tone(f, i * 0.055, 0.09, { type: "triangle", vol: 0.22 }));
+    this.tone(2093, 0.22, 0.45, { type: "triangle", vol: 0.2 });
+    this.tone(2637, 0.22, 0.45, { type: "sine", vol: 0.08 });
+  },
+  // 正解：「ピンポーン」
+  correct() {
+    this.tone(1319, 0, 0.35, { vol: 0.3 }); this.tone(2638, 0, 0.2, { vol: 0.06 });
+    this.tone(1047, 0.3, 0.9, { vol: 0.3 }); this.tone(2094, 0.3, 0.5, { vol: 0.06 });
+  },
+  // 不正解：「ブブー」
+  wrong() {
+    this.tone(140, 0, 0.14, { type: "square", vol: 0.18, attack: 0.01, filter: 900 });
+    this.tone(140, 0.2, 0.55, { type: "square", vol: 0.18, attack: 0.01, filter: 900 });
+  },
+};
+document.addEventListener("pointerdown", () => Sound.unlock(), true);
+document.addEventListener("keydown", () => Sound.unlock(), true);
+
 let Q = [], SOURCE = "", ASOF = "", RANKS = {}, G = null;
 let hist = LS.get("skq.hist", {}); // 証券コード → [出た回数, 正解数, 最後が正解なら1]
 const conf = Object.assign({ scope: "n225", industry: "", count: 10, speed: 120, mode: "choice", speak: false, kind: "text", big: true, years: null, top: 10, order: "rank", why: true }, LS.get("skq.conf", {}));
@@ -177,7 +232,7 @@ function nextQuestion() {
   app.innerHTML = `<div class="card"><div class="row muted"><span>${G.i + 1} / ${G.list.length}問</span><span>正解 ${G.log.filter((x) => x.ok).length}</span></div>
 ${q.rk ? `<p class="head">${esc(q.rk.head)}</p>` : ""}<p id="qtext"></p><div class="timer"><div style="width:100%"></div></div><div id="act"><button id="buzz">押す<small>スペースキー</small></button><button id="pass" class="sub">わからない</button></div></div>`;
   G.draw = (all) => { $("#qtext").innerHTML = esc(chars.slice(0, G.shown).join("")) + (all ? `<span class="rest">${esc(chars.slice(G.shown).join(""))}</span>` : ""); };
-  G.draw(); speak(q.q);
+  G.draw(); Sound.start(); speak(q.q);
   $("#buzz").onclick = buzz; $("#pass").onclick = () => finish(false, "");
   const readDone = () => countdown(10, () => finish(false, "", true));
   if (!conf.speed) return readDone();
@@ -199,7 +254,7 @@ function countdown(sec, onEnd) {
 }
 function buzz() {
   if (!G || G.phase !== "read") return;
-  stopAll(); G.phase = "answer";
+  stopAll(); G.phase = "answer"; Sound.buzz();
   const q = G.q, act = $("#act");
   if (conf.mode === "choice") {
     G.choices = makeChoices(q);
@@ -322,6 +377,7 @@ function finish(ok, given, timeout) {
   const q = G.q, h = hist[q.code] || [0, 0, 0], entry = { q, ok, given };
   hist[q.code] = [h[0] + 1, h[1] + (ok ? 1 : 0), ok ? 1 : 0]; LS.set("skq.hist", hist); G.log.push(entry);
   G.draw(true); $(".timer").hidden = true;
+  if (ok) Sound.correct(); else if (pressed) Sound.wrong();
   const why = ok ? "正解" : timeout ? "時間切れ" : pressed ? "不正解" : "わからない";
   $("#act").innerHTML = `<p class="result ${ok ? "ok" : "ng"}" role="status">${why}${pressed ? `<span class="muted">（${Math.round(G.shown / G.len * 100)}%まで聞いて押した）</span>` : ""}</p>
 ${given && (!ok || (conf.mode === "voice" && flat(given) !== flat(q.name))) ? `<p>${ok ? "聞き取り" : "あなたの答え"}：${esc(given)}</p>` : ""}<p class="answer">${esc(q.name)}</p>
@@ -329,7 +385,7 @@ ${given && (!ok || (conf.mode === "voice" && flat(given) !== flat(q.name))) ? `<
 ${!ok && given && conf.mode !== "choice" ? `<p><button id="fix" class="sub">合っていたので正解にする</button></p>` : ""}<button id="next" class="big">${G.i + 1 < G.list.length ? "次の問題" : "結果を見る"}</button>`;
   const shownAt = performance.now();
   $("#next").onclick = () => { if (performance.now() - shownAt > 400) nextQuestion(); }; // 時間切れと同時に押したキーで次へ飛ばさない
-  if ($("#fix")) $("#fix").onclick = () => { entry.ok = true; const x = hist[q.code]; x[1]++; x[2] = 1; LS.set("skq.hist", hist); $(".result").className = "result ok"; $(".result").textContent = "正解"; $("#fix").remove(); $("#next").focus(); };
+  if ($("#fix")) $("#fix").onclick = () => { entry.ok = true; const x = hist[q.code]; x[1]++; x[2] = 1; LS.set("skq.hist", hist); Sound.correct(); $(".result").className = "result ok"; $(".result").textContent = "正解"; $("#fix").remove(); $("#next").focus(); };
   $("#next").focus({ preventScroll: true });
 }
 function renderEnd() {
