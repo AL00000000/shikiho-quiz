@@ -46,7 +46,7 @@ const sendTo = (pid, m) => (pid === myPid ? onMsg(m) : H.conns.has(pid) && post(
 const hostPlayer = (pid) => H.players.find((p) => p.pid === pid);
 const roomMsg = () => ({ type: "room", players: H.players.map((p) => ({ ...p })), phase: H.phase, about: aboutConf() });
 const castRoom = () => cast(roomMsg());
-const aboutConf = () => [SCOPES[conf.scope][0], conf.industry || "すべての業種", (conf.count ? Math.min(conf.count, pool().length) : pool().length) + "問", MODES[conf.mode]].join("・");
+const aboutConf = () => [...(isRank() ? [`年間騰落率ランキング（${conf.big ? "500億円以上" : "全銘柄"}・${pickYears().length}年分・各年上位${conf.top}社）`] : [SCOPES[conf.scope][0], conf.industry || "すべての業種"]), (conf.count ? Math.min(conf.count, pool().length) : pool().length) + "問", MODES[conf.mode]].join("・");
 
 function hostData(c, m) {
   if (!m || typeof m !== "object") return;
@@ -86,7 +86,7 @@ function offline(pid) {
 }
 const allOut = () => H.players.filter((p) => p.on).every((p) => H.out.has(p.pid));
 const hostMs = () => (H.phase === "read" || H.phase === "collect" ? H.ms + performance.now() - H.t0 : H.ms);
-const questionMsg = () => ({ type: "q", i: H.i, total: H.list.length, text: H.list[H.i].q, speed: H.speed, mode: H.mode, ms: 0, out: [] });
+const questionMsg = () => ({ type: "q", i: H.i, total: H.list.length, text: H.list[H.i].q, head: H.list[H.i].rk?.head || "", speed: H.speed, mode: H.mode, ms: 0, out: [] });
 
 function startMatch() {
   const list = drawList();
@@ -124,7 +124,7 @@ function act(pid, m) {
     if (H.phase === "read" && allOut()) reveal(null);
   } else if (m.type === "ans" && H.phase === "answer" && pid === H.who) {
     const q = H.list[H.i];
-    if (H.mode === "choice") { const x = H.choices[m.v]; if (x) answered(x === q, x.name); }
+    if (H.mode === "choice") { const x = H.choices[m.v]; if (x) answered(x.code === q.code, x.name); }
     else {
       const t = String(m.v ?? "").slice(0, 60), alts = Array.isArray(m.alts) ? m.alts.slice(0, 5).map((x) => String(x).slice(0, 60)) : [];
       answered(H.mode === "voice" ? judgeVoice(q, [t, ...alts]) : judge(q, t), t);
@@ -154,10 +154,10 @@ function answered(ok, given) {
 function reveal(win) {
   clearTimeout(H.timer);
   H.phase = "reveal";
-  const { name, code, market, industry, text, q } = H.list[H.i];
-  H.log.push({ name, code, text, win: win && hostPlayer(win).name });
+  const { name, code, market, industry, text, q, rk } = H.list[H.i];
+  H.log.push({ name: (rk ? `${rk.y}年 ${rk.rank}位 ${pct(rk.ret)}　` : "") + name, code, text, win: win && hostPlayer(win).name });
   castRoom();
-  H.last = { type: "reveal", win, misses: H.misses, claims: H.mode === "choice" ? [] : H.misses.map((x) => x.pid), item: { name, code, market, industry, text, q }, last: H.i + 1 >= H.list.length };
+  H.last = { type: "reveal", win, misses: H.misses, claims: H.mode === "choice" ? [] : H.misses.map((x) => x.pid), item: { name, code, market, industry, text, q, rank: rk ? rk.head + "・" + rk.note : "", why: rk && conf.why ? rk.why : "" }, last: H.i + 1 >= H.list.length };
   cast(H.last); saveRoom();
   H.timer = setTimeout(hostNext, NEXT_SEC * 1000);
 }
@@ -298,8 +298,8 @@ function updLobby() { const b = $("#go"); if (!b) return; const n = M.players.fi
 function showTo(ms) { const q = M.q; q.shown = q.speed ? Math.min(q.chars.length, Math.floor(ms / q.speed)) : q.chars.length; $("#qtext").textContent = q.chars.slice(0, q.shown).join(""); }
 function renderMatchQ(m) {
   stopAll();
-  M.q = { i: m.i, mode: m.mode, speed: m.speed, chars: [...m.text], shown: 0 }; M.who = null; M.out = new Set(m.out); M.note = "";
-  app.innerHTML = `<div class="card"><ul class="players"></ul><div class="muted">${m.i + 1} / ${m.total}問</div><p id="qtext"></p><div class="timer"><div style="width:100%"></div></div><div id="act"></div></div>`;
+  M.q = { i: m.i, mode: m.mode, speed: m.speed, chars: [...m.text], shown: 0, head: m.head }; M.who = null; M.out = new Set(m.out); M.note = "";
+  app.innerHTML = `<div class="card"><ul class="players"></ul><div class="muted">${m.i + 1} / ${m.total}問</div>${m.head ? `<p class="head">${esc(m.head)}</p>` : ""}<p id="qtext"></p><div class="timer"><div style="width:100%"></div></div><div id="act"></div></div>`;
   drawPlayers(); run(m.ms || 0);
 }
 function run(from) { // 問題文を from ミリ秒の位置から流す
@@ -341,7 +341,7 @@ function showReveal(m) {
   const q = M.q, x = m.item;
   $("#qtext").innerHTML = esc(q.chars.slice(0, q.shown).join("")) + `<span class="rest">${esc(q.chars.slice(q.shown).join(""))}</span>`;
   $("#act").innerHTML = `<p class="result ${m.win === myPid ? "ok" : "ng"}" role="status">${m.win ? (m.win === myPid ? "あなたの正解" : esc(nameOf(m.win)) + "さんの正解") : "正解者なし"}</p>${m.note ? `<p class="status">${esc(m.note)}</p>` : ""}${m.misses.map((x) => `<p class="muted">${esc(nameOf(x.pid))}の答え：${esc(x.given)}</p>`).join("")}
-<p class="answer">${esc(x.name)}</p><p class="muted">${esc([x.code, x.market, x.industry].filter(Boolean).join("・"))}</p>${x.q !== x.text ? `<p class="full">${esc(x.text)}</p>` : ""}<div id="vote">${m.claims.includes(myPid) ? `<p><button id="fix" class="sub">合っていたので正解にしていいか、みんなに聞く</button></p>` : ""}</div>${M.host ? `<button id="next" class="big">${m.last ? "結果を見る" : "次の問題"}</button>` : ""}`;
+<p class="answer">${esc(x.name)}</p><p class="muted">${esc([x.code, x.market, x.industry].filter(Boolean).join("・"))}</p>${x.rank ? `<p class="muted">${esc(x.rank)}</p>` : ""}${x.why ? `<p class="why">上がった背景：${esc(x.why)}</p>` : ""}${x.q !== x.text ? `<p class="full">${esc(x.text)}</p>` : ""}<div id="vote">${m.claims.includes(myPid) ? `<p><button id="fix" class="sub">合っていたので正解にしていいか、みんなに聞く</button></p>` : ""}</div>${M.host ? `<button id="next" class="big">${m.last ? "結果を見る" : "次の問題"}</button>` : ""}`;
   if (M.host) $("#next").onclick = () => { if (H.phase === "reveal" && !H.vote) hostNext(); };
   if ($("#fix")) $("#fix").onclick = () => { $("#fix").disabled = true; up({ type: "claim", i: q.i }); };
   countdown(NEXT_SEC, () => {});

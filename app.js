@@ -10,9 +10,9 @@ const param = new URLSearchParams(location.search).get("mute"); // ?mute=1 で�
 if (param !== null) LS.set("skq.mute", param !== "0");
 const MUTED = LS.get("skq.mute", false);
 
-let Q = [], SOURCE = "", ASOF = "", G = null;
+let Q = [], SOURCE = "", ASOF = "", RANKS = {}, G = null;
 let hist = LS.get("skq.hist", {}); // 証券コード → [出た回数, 正解数, 最後が正解なら1]
-const conf = Object.assign({ scope: "n225", industry: "", count: 10, speed: 120, mode: "choice", speak: false }, LS.get("skq.conf", {}));
+const conf = Object.assign({ scope: "n225", industry: "", count: 10, speed: 120, mode: "choice", speak: false, kind: "text", big: true, years: null, top: 10, order: "rank", why: true }, LS.get("skq.conf", {}));
 
 // ---------- パスワード ----------
 async function unlock(pw) {
@@ -24,7 +24,7 @@ async function unlock(pw) {
   let z;
   try { z = await crypto.subtle.decrypt({ name: "AES-GCM", iv: b.slice(16, 28) }, key, b.slice(28)); } catch { throw new Error("pw"); }
   const d = JSON.parse(await new Response(new Blob([z]).stream().pipeThrough(new DecompressionStream("gzip"))).text());
-  SOURCE = d.source; ASOF = `${Number(d.asof.slice(0, 4))}年${Number(d.asof.slice(4, 6))}月末時点`;
+  SOURCE = d.source; RANKS = d.ranks || {}; ASOF = `${Number(d.asof.slice(0, 4))}年${Number(d.asof.slice(4, 6))}月末時点`;
   Q = d.items.map(([code, name, text, masked, market, industry, index, yomi]) => ({ code, name, text, q: masked || text, market, industry, index, yomi }));
 }
 function renderGate() {
@@ -78,18 +78,38 @@ async function loadRank() {
   } catch { rankState = "error"; }
   onRank();
 }
-const pool = () => Q.filter((q) => SCOPES[conf.scope][1](q) && (!conf.industry || q.industry === conf.industry));
+// ---------- 年間騰落率ランキング（株ログ「時価総額500億円以上の年間騰落率ランキング」のデータ。build.py で data.bin に入る）----------
+// 問題は「◯年の騰落率◯位」の会社の特色。順位は全上場銘柄の中での順位で、特色のない会社などは出ないので番号が飛ぶことがある
+const YEARS = () => Object.keys(RANKS).map(Number).sort((a, b) => a - b);
+const pickYears = () => (conf.years || YEARS()).filter((y) => RANKS[y]);
+const byCode = () => (byCode.m ||= new Map(Q.map((q) => [q.code, q])));
+const pct = (v) => (v > 0 ? "+" : "") + v.toFixed(1) + "%";
+const mdOf = (d) => `${Number(d.slice(5, 7))}/${Number(d.slice(8))}`;
+function rankItems(y, top = conf.top) {
+  const r = RANKS[y], last = r.d1.slice(5) !== "12-30" && r.d1.slice(5) !== "12-31" && r.d1.slice(5) !== "12-29" && r.d1.slice(5) !== "12-28";
+  return r[conf.big ? "big" : "all"].filter((x) => x[2] <= top && byCode().has(x[0])).map(([c, ret, rank, sd]) => {
+    const q = byCode().get(c);
+    return { ...q, rk: { y, rank, ret, why: r.why?.[c] || "", head: `${y}年の騰落率 ${rank}位（${pct(ret)}）`, note: [conf.big ? "時価総額500億円以上の中で" : "全銘柄の中で", sd ? `${mdOf(sd)}に500億円に届いた日から` : "", last ? `${mdOf(r.d1)}まで` : ""].filter(Boolean).join("・") } };
+  });
+}
+const isRank = () => conf.kind === "rank";
+const pool = () => isRank() ? pickYears().flatMap((y) => rankItems(y)) : Q.filter((q) => SCOPES[conf.scope][1](q) && (!conf.industry || q.industry === conf.industry));
 const opts = (list, cur) => list.map(([v, t]) => `<option value="${esc(v)}"${String(v) === String(cur) ? " selected" : ""}>${esc(t)}</option>`).join("");
 const MODES = { choice: "会社名の4択", input: "会社名を入力", voice: "音声で答える" };
 function settingsHTML() {
   const inds = [...new Set(Q.map((q) => q.industry).filter(Boolean))].sort((a, b) => a.localeCompare(b, "ja"));
   return `<div class="grid">
-<label>範囲<select id="scope">${opts(Object.entries(SCOPES).map(([k, v]) => [k, v[0]]), conf.scope)}</select></label>
-<label>業種<select id="industry">${opts([["", "すべての業種"], ...inds.map((x) => [x, x])], conf.industry)}</select></label>
+<label>出題<select id="kind">${opts([["text", "特色から会社名"], ["rank", "年間騰落率ランキング"]], conf.kind)}</select></label>
+<label class="tx">範囲<select id="scope">${opts(Object.entries(SCOPES).map(([k, v]) => [k, v[0]]), conf.scope)}</select></label>
+<label class="tx">業種<select id="industry">${opts([["", "すべての業種"], ...inds.map((x) => [x, x])], conf.industry)}</select></label>
 <label>問題数<select id="count">${opts([[10, "10問"], [20, "20問"], [50, "50問"], [0, "範囲の全部"]], conf.count)}</select></label>
 <label>答え方<select id="mode">${opts(Object.entries(MODES), conf.mode)}</select></label>
 <label>文字の速さ<select id="speed">${opts([[200, "ゆっくり"], [120, "ふつう"], [70, "はやい"], [0, "最初から全文"]], conf.speed)}</select></label>
-${speakHTML()}</div><p id="n" class="muted"></p>`;
+<label class="rk">対象<select id="big">${opts([["1", "時価総額500億円以上だけ"], ["0", "500億円未満も入れる"]], conf.big ? 1 : 0)}</select></label>
+<label class="rk">各年の<select id="top">${opts([[3, "上位3社"], [10, "上位10社"], [30, "上位30社"], [50, "上位50社"]], conf.top)}</select></label>
+<label class="rk">順番<select id="order">${opts([["rank", "年ごとに1位から"], ["rand", "ばらばら"]], conf.order)}</select></label>
+<label class="check rk"><input type="checkbox" id="why"${conf.why ? " checked" : ""}>答えのあとに上がった背景も出す（株探の年末特集の見出し。2014〜2025年の、時価総額で絞らない上位の会社だけ）</label>
+${speakHTML()}</div><fieldset class="rk years"><legend>入れる年 <button type="button" class="sub" data-y="all">全部</button><button type="button" class="sub" data-y="5">直近5年</button><button type="button" class="sub" data-y="none">なし</button></legend>${YEARS().map((y) => `<label class="check"><input type="checkbox" value="${y}"${pickYears().includes(y) ? " checked" : ""}>${y}</label>`).join("")}</fieldset><p id="n" class="muted"></p>`;
 }
 const speakHTML = () => `<label class="check"><input type="checkbox" id="speak"${conf.speak ? " checked" : ""}>問題文を読み上げる</label>`;
 const bindSpeak = () => { $("#speak").onchange = (e) => { conf.speak = e.target.checked; LS.set("skq.conf", conf); }; };
@@ -97,16 +117,25 @@ function bindSettings(onChange) {
   const upd = () => {
     const el = $("#n"); if (!el) return;
     if (isTv() && !RANK && rankState !== "error") loadRank();
+    document.querySelectorAll(".tx").forEach((x) => { x.hidden = isRank(); });
+    document.querySelectorAll(".rk").forEach((x) => { x.hidden = !isRank(); });
     const c = pool().length;
+    if (isRank()) { const ys = pickYears(), last = ys.at(-1); el.textContent = ys.length ? `${ys.length}年分で${c.toLocaleString()}問。順位は${conf.big ? "時価総額500億円以上の銘柄" : "すべての銘柄"}の中での順位で、特色欄のない会社などは出ません。${RANKS[last] && !/-12-(2[89]|3[01])$/.test(RANKS[last].d1) ? `${last}年は${mdOf(RANKS[last].d1)}まで。` : ""}` : "入れる年を選んでください。"; return onChange(c); }
     el.textContent = isTv() && !RANK ? (rankState === "error" ? "売買代金のデータを読み込めませんでした。範囲を選び直すと、もう一度試します。" : "売買代金のデータを読み込んでいます…")
       : `この範囲は${c.toLocaleString()}問${isTv() ? `（${RANK.label}の合計）` : ["topix", "prime", "standard", "growth"].includes(conf.scope) ? `（${ASOF}）` : ""}。まだ出ていない会社から先に出ます。`;
     onChange(c);
   };
   onRank = upd;
-  for (const k of ["scope", "industry", "count", "mode", "speed"]) $("#" + k).onchange = (e) => { conf[k] = ["count", "speed"].includes(k) ? Number(e.target.value) : e.target.value; LS.set("skq.conf", conf); if (rankState === "error") rankState = ""; upd(); };
+  document.querySelectorAll(".years input").forEach((b) => { b.onchange = () => { conf.years = [...document.querySelectorAll(".years input:checked")].map((x) => Number(x.value)); LS.set("skq.conf", conf); upd(); }; });
+  document.querySelectorAll(".years button").forEach((b) => { b.onclick = () => {
+    const ys = YEARS(), v = b.dataset.y; conf.years = v === "all" ? ys : v === "none" ? [] : ys.slice(-5);
+    document.querySelectorAll(".years input").forEach((x) => { x.checked = conf.years.includes(Number(x.value)); }); LS.set("skq.conf", conf); upd(); }; });
+  $("#why").onchange = (e) => { conf.why = e.target.checked; LS.set("skq.conf", conf); };
+  for (const k of ["kind", "big", "top", "order", "scope", "industry", "count", "mode", "speed"]) $("#" + k).onchange = (e) => { conf[k] = ["count", "speed", "top"].includes(k) ? Number(e.target.value) : k === "big" ? e.target.value === "1" : e.target.value; LS.set("skq.conf", conf); if (rankState === "error") rankState = ""; upd(); };
   bindSpeak(); upd();
 }
 function drawList() { // 今の設定で出す問題を選ぶ
+  if (isRank()) { const p = pool(); return conf.order === "rank" ? (conf.count ? p.slice(0, conf.count) : p) : shuffle(p).slice(0, conf.count || p.length); }
   const p = shuffle(pool()).sort((a, b) => (hist[a.code]?.[0] || 0) - (hist[b.code]?.[0] || 0));
   return shuffle(conf.count ? p.slice(0, conf.count) : p);
 }
@@ -121,7 +150,7 @@ function renderHome() {
 <p class="muted">問題文はメモ「${esc(SOURCE)}」の要旨そのままです。会社名が文中に出る部分だけ「〇〇」にしてあり、答えのあとに全文が出ます。記録はひとりで遊んだ分だけ、このブラウザに残ります。</p></div>`;
   if ($("#reset")) $("#reset").onclick = () => { if (confirm("これまでの記録を消しますか？")) { hist = {}; LS.set("skq.hist", hist); renderHome(); } };
   if ($("#wrong")) $("#wrong").onclick = () => startGame(wrong);
-  $("#start").onclick = () => startGame(drawList());
+  $("#start").onclick = () => startGame(drawList(), isRank() && conf.order === "rank");
   $("#mk").onsubmit = (e) => { e.preventDefault(); createRoom($("#name").value); };
   bindSettings((c) => { $("#start").disabled = !c; });
 }
@@ -134,18 +163,19 @@ function speak(text) {
   for (const part of text.replace(/〇〇/g, "まるまる").match(/[^。、]+[。、]?/g) || []) { const u = new SpeechSynthesisUtterance(part); u.lang = "ja-JP"; u.rate = 1.15; speechSynthesis.speak(u); }
 }
 function makeChoices(q, not = []) { // 同じ業種から3社を混ぜる。not は先に間違えた人が選んだ社名
-  const others = shuffle(Q.filter((x) => x !== q && x.industry === q.industry && !not.includes(x.name)));
-  const rest = others.length < 3 ? shuffle(Q.filter((x) => x !== q && x.industry !== q.industry && !not.includes(x.name))) : [];
+  const near = q.rk ? Q.filter((x) => RANKS[q.rk.y][conf.big ? "big" : "all"].some((r) => r[0] === x.code)) : Q.filter((x) => x.industry === q.industry); // ランキングの問題は同じ年のランキングの会社から
+  const others = shuffle(near.filter((x) => x.code !== q.code && !not.includes(x.name)));
+  const rest = others.length < 3 ? shuffle(Q.filter((x) => x.code !== q.code && !near.includes(x) && !not.includes(x.name))) : [];
   return shuffle([q, ...[...others, ...rest].slice(0, 3)]);
 }
-function startGame(list) { G = { list: shuffle(list), i: -1, log: [] }; $("#quit").hidden = false; nextQuestion(); }
+function startGame(list, keep) { G = { list: keep ? list : shuffle(list), i: -1, log: [] }; $("#quit").hidden = false; nextQuestion(); }
 function nextQuestion() {
   stopAll();
   if (++G.i >= G.list.length) return renderEnd();
   const q = G.q = G.list[G.i], chars = [...q.q];
   G.phase = "read"; G.shown = conf.speed ? 0 : chars.length; G.len = chars.length;
   app.innerHTML = `<div class="card"><div class="row muted"><span>${G.i + 1} / ${G.list.length}問</span><span>正解 ${G.log.filter((x) => x.ok).length}</span></div>
-<p id="qtext"></p><div class="timer"><div style="width:100%"></div></div><div id="act"><button id="buzz">押す<small>スペースキー</small></button><button id="pass" class="sub">わからない</button></div></div>`;
+${q.rk ? `<p class="head">${esc(q.rk.head)}</p>` : ""}<p id="qtext"></p><div class="timer"><div style="width:100%"></div></div><div id="act"><button id="buzz">押す<small>スペースキー</small></button><button id="pass" class="sub">わからない</button></div></div>`;
   G.draw = (all) => { $("#qtext").innerHTML = esc(chars.slice(0, G.shown).join("")) + (all ? `<span class="rest">${esc(chars.slice(G.shown).join(""))}</span>` : ""); };
   G.draw(); speak(q.q);
   $("#buzz").onclick = buzz; $("#pass").onclick = () => finish(false, "");
@@ -183,7 +213,7 @@ function buzz() {
     countdown(voice ? 25 : 40, () => { late = true; go(); });
   }
 }
-const choose = (i) => { if (G?.phase === "answer" && G.choices?.[i]) finish(G.choices[i] === G.q, G.choices[i].name); };
+const choose = (i) => { if (G?.phase === "answer" && G.choices?.[i]) finish(G.choices[i].code === G.q.code, G.choices[i].name); };
 
 // 全角半角・大文字小文字・ひらがなカタカナ・記号と、「ホールディングス」などの有無は区別しない
 const flat = (s) => s.normalize("NFKC").toLowerCase().replace(/[ぁ-ゖ]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 0x60)).replace(/株式会社|\(株\)/g, "").replace(/[\s・.,、。&'’\-()ー]/g, "");
@@ -196,7 +226,7 @@ function judge(q, text) {
   // 略した形がほかの会社の正式名と同じなら、その会社を答えたとみなす
   return [bare(q.name), bare(q.yomi)].includes(bare(text)) && !isOther(q, a);
 }
-const isOther = (q, a) => Q.some((x) => x !== q && flat(x.name) === a);
+const isOther = (q, a) => Q.some((x) => x.code !== q.code && flat(x.name) === a);
 
 // ---------- 音声入力 ----------
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -295,7 +325,7 @@ function finish(ok, given, timeout) {
   const why = ok ? "正解" : timeout ? "時間切れ" : pressed ? "不正解" : "わからない";
   $("#act").innerHTML = `<p class="result ${ok ? "ok" : "ng"}" role="status">${why}${pressed ? `<span class="muted">（${Math.round(G.shown / G.len * 100)}%まで聞いて押した）</span>` : ""}</p>
 ${given && (!ok || (conf.mode === "voice" && flat(given) !== flat(q.name))) ? `<p>${ok ? "聞き取り" : "あなたの答え"}：${esc(given)}</p>` : ""}<p class="answer">${esc(q.name)}</p>
-<p class="muted">${esc([q.code, q.market, q.industry].filter(Boolean).join("・"))}</p>${q.q !== q.text ? `<p class="full">${esc(q.text)}</p>` : ""}
+<p class="muted">${esc([q.code, q.market, q.industry].filter(Boolean).join("・"))}</p>${q.rk ? `<p class="muted">${esc(q.rk.head + "・" + q.rk.note)}</p>${conf.why && q.rk.why ? `<p class="why">上がった背景：${esc(q.rk.why)}</p>` : ""}` : ""}${q.q !== q.text ? `<p class="full">${esc(q.text)}</p>` : ""}
 ${!ok && given && conf.mode !== "choice" ? `<p><button id="fix" class="sub">合っていたので正解にする</button></p>` : ""}<button id="next" class="big">${G.i + 1 < G.list.length ? "次の問題" : "結果を見る"}</button>`;
   const shownAt = performance.now();
   $("#next").onclick = () => { if (performance.now() - shownAt > 400) nextQuestion(); }; // 時間切れと同時に押したキーで次へ飛ばさない
@@ -307,7 +337,7 @@ function renderEnd() {
   const log = G.log, ok = log.filter((x) => x.ok).length, miss = log.filter((x) => !x.ok).map((x) => x.q);
   G = null;
   app.innerHTML = `<div class="card"><h2>${log.length}問中 ${ok}問正解</h2><div class="row"><button id="home">トップへ</button>${miss.length ? `<button id="again" class="sub">まちがえた${miss.length}問をもう一度</button>` : ""}</div></div>
-<div class="card"><ul class="list">${log.map((x) => `<li><b class="${x.ok ? "ok" : "ng"}">${x.ok ? "○" : "×"} ${esc(x.q.name)}</b>（${esc(x.q.code)}）<br>${esc(x.q.text)}</li>`).join("")}</ul></div>`;
+<div class="card"><ul class="list">${log.map((x) => `<li><b class="${x.ok ? "ok" : "ng"}">${x.ok ? "○" : "×"} ${x.q.rk ? esc(x.q.rk.y + "年 " + x.q.rk.rank + "位 " + pct(x.q.rk.ret)) + "　" : ""}${esc(x.q.name)}</b>（${esc(x.q.code)}）<br>${esc(x.q.text)}</li>`).join("")}</ul></div>`;
   $("#home").onclick = renderHome;
   if (miss.length) $("#again").onclick = () => startGame(miss);
   scrollTo(0, 0);

@@ -47,3 +47,8 @@ label.check { display: flex; gap: 8px; align-items: center; }
 .url { font-size: 15px; overflow-wrap: anywhere; user-select: all; background: #f4f1ea; border-radius: 6px; padding: 10px; }
 .status { min-height: 1.7em; margin: 8px 0; }
 #net { position: sticky; top: 0; z-index: 2; padding: 8px 16px; background: #fdf0c4; text-align: center; font-size: 14px; }
+.head { font-weight: bold; color: #9c6b18; margin: 6px 0 0; }
+.years { border: 1px solid #ddd; border-radius: 8px; display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 8px 0; }
+.years legend button { margin-left: 6px; padding: 2px 8px; font-size: 13px; }
+[hidden] { display: none !important; }
+.why { background: #f2ede0; padding: 6px 10px; border-radius: 6px; }

@@ -14,6 +14,7 @@ NOTE = max((Path.home() / "notes/notes/投資").glob("四季報特色欄DB_*.md"
 JPX = ROOT / "local/data_j.xlsx"  # 東証上場銘柄一覧。tools/update_jpx.py が毎月入れ替える
 N225 = Path.home() / "easy-hayaoshi-quiz/data/stock_meta/n225.txt"  # 日経平均の構成銘柄（入れ替えがあったらここを直す）
 EDINET = ROOT / "local/Edinetcode.zip"  # 会社名の読み。https://disclosure2dl.edinet-fsa.go.jp/searchdocument/codelist/Edinetcode.zip
+RANKS = Path.home() / "kabulog/kabutan-ranking/kensho_yearly/data/result.json"  # 株ログの年間騰落率ランキング（kensho_yearly/analyze.py が作る）
 ITER = 1_000_000  # app.js の ITER と同じにする
 
 nfkc = lambda s: unicodedata.normalize("NFKC", s)
@@ -55,6 +56,24 @@ def readings():
         rows = list(csv.reader(io.StringIO(z.read("EdinetcodeDlInfo.csv").decode("cp932"))))
     name, code = rows[1].index("提出者名（ヨミ）"), rows[1].index("証券コード")
     return {r[code][:4]: re.sub(r"カブシキ[ガカ]イシャ|\s", "", nfkc(r[name])) for r in rows[2:] if r[code].endswith("0")}
+
+
+def ranks():
+    """年 → 上位50社。big は時価総額500億円以上だけで順位づけ（年の途中で届いた銘柄は届いた日の終値から）、all は絞らない。
+    各行は [コード, 騰落率, 順位, 起点の日（途中で500億円に届いた銘柄だけ）]"""
+    d = json.loads(RANKS.read_text(encoding="utf-8"))
+    out = {}
+    for y in d["years"]:
+        out[y["year"]] = {"d1": y["d1"], "n": [y["all"]["n"], y["nraw"]],
+                          "big": [[r["c"], r["ret"], i + 1, r["sd"] if r["mode"] == "cross" else ""] for i, r in enumerate(y["rows"][:50])],
+                          "all": [[r["c"], r["ret"], i + 1, ""] for i, r in enumerate(y["raw30"][:50])]}
+    # 上がった背景：株探の年末特集の見出し（tools/fetch_reasons.py で local/reasons.json に集める。2014〜2025年、絞らない上位50〜100社）
+    why = ROOT / "local/reasons.json"
+    for k, v in (json.loads(why.read_text(encoding="utf-8")) if why.exists() else {}).items():
+        y = int(k[:4])
+        if y in out:
+            out[y].setdefault("why", {}).update(v)
+    return out
 
 
 def core(name):
@@ -119,7 +138,7 @@ def main():
     assert len(set(codes)) == len(codes)
     unused = [c for c in EXTRA if c not in {m[0] for m in masked}]
     title = re.search(r"^title: (.+)$", NOTE.read_text(encoding="utf-8"), re.M).group(1)
-    raw = json.dumps({"source": title, "asof": asof, "items": items}, ensure_ascii=False, separators=(",", ":")).encode()
+    raw = json.dumps({"source": title, "asof": asof, "ranks": ranks(), "items": items}, ensure_ascii=False, separators=(",", ":")).encode()
     pw = (ROOT / "local/pw.txt").read_text().strip().encode()
     salt, iv = os.urandom(16), os.urandom(12)
     key = PBKDF2HMAC(hashes.SHA256(), 32, salt, ITER).derive(pw)
