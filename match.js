@@ -370,6 +370,9 @@ addEventListener("keydown", (e) => {
   else if (M.step === "ask" && M.choices && /^[1-4]$/.test(e.key)) M.send(Number(e.key) - 1);
 });
 
+// 新しい版が出たとき、自動で読み込み直してよい画面か（update.js）。トップ・パスワード・待合室だけ。待合室は読み込み直しても同じ部屋に戻れる
+window.canReload = () => (M ? M.phase === "lobby" && (M.host ? M.ready : !!link && M.joined && !M.retry) && "idle" : !G && !!$("#mk, .gate button:not(:disabled)"));
+
 // ==================== 起動 ====================
 (async () => {
   const code = (new URLSearchParams(location.search).get("r") || "").toLowerCase().replace(/[^a-z0-9]/g, ""), room = SS.get("skq.room", null), mine = room && room.code === code;
